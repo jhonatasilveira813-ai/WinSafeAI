@@ -24,7 +24,7 @@ class Settings:
     api_host: str = os.getenv("API_FOOTBALL_HOST", "v3.football.api-sports.io").strip()
     timezone: str = os.getenv("TIMEZONE", "America/Sao_Paulo").strip()
     scan_days_ahead: int = _int_env("SCAN_DAYS_AHEAD", 0, 0, 14)
-    max_odds_pages: int = _int_env("MAX_ODDS_PAGES", 1, 1, 5)
+    max_odds_pages: int = _int_env("MAX_ODDS_PAGES", 2, 1, 5)
     request_timeout: int = _int_env("REQUEST_TIMEOUT", 25, 5, 60)
     send_telegram: bool = os.getenv("SEND_TELEGRAM", "true").strip().lower() == "true"
 
