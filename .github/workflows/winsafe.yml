@@ -58,5 +58,5 @@ jobs:
           TIMEZONE: "America/Sao_Paulo"
           API_FOOTBALL_HOST: "v3.football.api-sports.io"
           SCAN_DAYS_AHEAD: "0"
-          MAX_ODDS_PAGES: "1"
+          MAX_ODDS_PAGES: "2"
         run: python main.py
