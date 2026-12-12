@@ -1,0 +1,201 @@
+
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from core.analyzer import analyze_candidate
+from core.api_football import APIFootballClient
+from core.config import settings
+
+
+WIN_MARKET_NAMES = {
+    "match winner",
+    "1x2",
+    "full time result",
+    "fulltime result",
+    "regular time result",
+}
+
+HOME_LABELS = {"home", "1"}
+AWAY_LABELS = {"away", "2"}
+DRAW_LABELS = {"draw", "x"}
+
+
+def _market_is_match_winner(name: str) -> bool:
+    return " ".join(str(name).lower().split()) in WIN_MARKET_NAMES
+
+
+def _selection_for_team(value: str, home: str, away: str):
+    label = " ".join(str(value).strip().lower().split())
+
+    if label in HOME_LABELS or label == home.strip().lower():
+        return home
+
+    if label in AWAY_LABELS or label == away.strip().lower():
+        return away
+
+    # Empate nunca será selecionado.
+    return None
+
+
+def _load_fixtures(client, scan_date):
+    """Busca os jogos do dia uma única vez e indexa pelo ID."""
+    payload = client.get("fixtures", {"date": scan_date})
+    fixtures = {}
+
+    for item in payload.get("response", []) or []:
+        fixture = item.get("fixture") or {}
+        fixture_id = fixture.get("id")
+        teams = item.get("teams") or {}
+
+        home = (teams.get("home") or {}).get("name")
+        away = (teams.get("away") or {}).get("name")
+
+        if fixture_id and home and away:
+            fixtures[fixture_id] = {
+                "home": home,
+                "away": away,
+                "league": (item.get("league") or {}).get("name")
+                or "Competição não informada",
+                "kickoff": fixture.get("date")
+                or "Horário não informado",
+            }
+
+    return fixtures
+
+
+def _extract_candidates(payload, fixtures):
+    found = {}
+
+    for item in payload.get("response", []) or []:
+        fixture_id = (item.get("fixture") or {}).get("id")
+        match = fixtures.get(fixture_id)
+
+        if not match:
+            continue
+
+        home = match["home"]
+        away = match["away"]
+
+        for bookmaker in item.get("bookmakers", []) or []:
+            bookmaker_name = bookmaker.get("name") or "Casa não informada"
+
+            for bet in bookmaker.get("bets", []) or []:
+                if not _market_is_match_winner(bet.get("name", "")):
+                    continue
+
+                for value in bet.get("values", []) or []:
+                    selection = _selection_for_team(
+                        value.get("value", ""), home, away
+                    )
+
+                    if selection is None:
+                        continue
+
+                    try:
+                        odd = float(value.get("odd"))
+                    except (TypeError, ValueError):
+                        continue
+
+                    if not settings.min_odds <= odd <= settings.max_odds:
+                        continue
+
+                    key = (fixture_id, selection)
+                    current = found.get(key)
+
+                    if current is None or odd > current["odds"]:
+                        found[key] = {
+                            "home": home,
+                            "away": away,
+                            "selection": selection,
+                            "odds": odd,
+                            "score": None,
+                            "reasons": [
+                                "Mercado Match Winner (1X2) identificado.",
+                                f"Odd dentro da faixa configurada: {odd:.2f}.",
+                                "Cotação disponível na casa informada.",
+                            ],
+                            "source": "API-Football",
+                            "fixture_id": fixture_id,
+                            "league": match["league"],
+                            "kickoff": match["kickoff"],
+                            "bookmaker": bookmaker_name,
+                        }
+
+    candidates = []
+
+    for raw in found.values():
+        candidate = analyze_candidate(raw)
+        if candidate:
+            candidates.append(candidate)
+
+    return candidates
+
+
+def run_scan():
+    if settings.demo_mode:
+        print("Modo demonstração ativado; scanner real não será consultado.")
+        return []
+
+    client = APIFootballClient()
+
+    status = client.check_connection()
+    account = (status.get("response") or {}).get("requests", {})
+
+    if account:
+        print(
+            f"API conectada. Consumo informado: "
+            f"{account.get('current', '?')}; "
+            f"limite diário: {account.get('limit_day', '?')}."
+        )
+
+    today = datetime.now(ZoneInfo(settings.timezone)).date()
+    results = []
+    total_requests = 0
+
+    for offset in range(settings.scan_days_ahead + 1):
+        scan_date = (today + timedelta(days=offset)).isoformat()
+
+        print(f"Consultando partidas e odds para {scan_date}...")
+
+        # Uma consulta de calendário por dia, não uma por partida.
+        fixtures = _load_fixtures(client, scan_date)
+        total_requests += 1
+
+        print(f"  Partidas identificadas: {len(fixtures)}.")
+
+        for page in range(1, settings.max_odds_pages + 1):
+            payload = client.get_prematch_odds(scan_date, page)
+            total_requests += 1
+
+            odds_games = payload.get("response") or []
+            page_candidates = _extract_candidates(payload, fixtures)
+            results.extend(page_candidates)
+
+            paging = payload.get("paging") or {}
+            page_total = int(paging.get("total") or 1)
+
+            print(
+                f"  Página {page}/{min(page_total, settings.max_odds_pages)}: "
+                f"{len(odds_games)} partidas com odds; "
+                f"{len(page_candidates)} candidatos."
+            )
+
+            if page >= page_total or page >= settings.max_odds_pages:
+                break
+
+    # Remove duplicatas, mantendo a melhor cotação.
+    unique = {}
+
+    for item in results:
+        key = (item.fixture_id, item.selection)
+
+        if key not in unique or item.odds > unique[key].odds:
+            unique[key] = item
+
+    print(f"Consultas de dados realizadas: {total_requests}.")
+
+    return sorted(
+        unique.values(),
+        key=lambda item: item.odds,
+        reverse=True,
+    )
