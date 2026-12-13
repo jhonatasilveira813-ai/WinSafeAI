@@ -11,6 +11,7 @@ SENT_FILE = Path(__file__).resolve().parent / "data" / "sent_alerts.json"
 
 MIN_DOUBLE_ODDS = 1.70
 MAX_DOUBLE_ODDS = 2.00
+MAX_DOUBLES_PER_SCAN = 2
 
 
 def load_sent_keys():
@@ -28,11 +29,13 @@ def save_sent_keys(keys):
     )
 
 
-def choose_double(opportunities):
+def choose_doubles(opportunities, sent_keys=None):
+    if sent_keys is None:
+        sent_keys = set()
+
     valid_doubles = []
 
     for first, second in combinations(opportunities, 2):
-        # Não combinar duas seleções do mesmo jogo.
         if first.fixture_id is None or second.fixture_id is None:
             continue
 
@@ -42,6 +45,11 @@ def choose_double(opportunities):
         combined_odds = first.odds * second.odds
 
         if MIN_DOUBLE_ODDS <= combined_odds <= MAX_DOUBLE_ODDS:
+            key = double_key(first, second)
+
+            if key in sent_keys:
+                continue
+
             score = (first.score or 0) + (second.score or 0)
             distance = abs(combined_odds - 1.85)
 
@@ -49,12 +57,29 @@ def choose_double(opportunities):
                 (score, distance, first, second, combined_odds)
             )
 
-    if not valid_doubles:
-        return None
+    # Prioriza pontuação e proximidade da odd ideal de 1.85.
+    valid_doubles.sort(key=lambda item: (-item[0], item[1]))
 
-    valid_doubles.sort(key=lambda item: (item[0], -item[1]), reverse=True)
+    selected = []
+    used_fixtures = set()
 
-    return valid_doubles[0][2:]
+    for _, _, first, second, combined_odds in valid_doubles:
+        if len(selected) >= MAX_DOUBLES_PER_SCAN:
+            break
+
+        # Não reutiliza jogos em outras duplas da mesma varredura.
+        if first.fixture_id in used_fixtures:
+            continue
+
+        if second.fixture_id in used_fixtures:
+            continue
+
+        selected.append((first, second, combined_odds))
+
+        used_fixtures.add(first.fixture_id)
+        used_fixtures.add(second.fixture_id)
+
+    return selected
 
 
 def double_key(first, second):
@@ -62,9 +87,9 @@ def double_key(first, second):
     return "DOUBLE:" + "|".join(keys)
 
 
-def format_double(first, second, combined_odds):
+def format_double(first, second, combined_odds, number):
     return (
-        "🎯 WINSAFE AI — DUPLA PARA AVALIAÇÃO\n\n"
+        f"🎯 WINSAFE AI — DUPLA {number} PARA AVALIAÇÃO\n\n"
         "SELEÇÃO 1\n"
         f"{first.home} x {first.away}\n"
         f"Escolha: {first.selection}\n"
@@ -87,6 +112,7 @@ def main():
     print("=" * 56)
     print(f"Odds individuais: {settings.min_odds:.2f} a {settings.max_odds:.2f}")
     print(f"Odd da dupla: {MIN_DOUBLE_ODDS:.2f} a {MAX_DOUBLE_ODDS:.2f}")
+    print(f"Máximo de duplas por varredura: {MAX_DOUBLES_PER_SCAN}")
     print(f"Modo: {'DEMONSTRAÇÃO' if settings.demo_mode else 'API-Football REAL'}")
 
     try:
@@ -105,14 +131,6 @@ def main():
         print(item.to_text())
         print("-" * 56)
 
-    selected_double = choose_double(opportunities)
-
-    if selected_double:
-        first, second, combined_odds = selected_double
-        print(format_double(first, second, combined_odds))
-    else:
-        print("Nenhuma dupla atende aos critérios nesta consulta.")
-
     if not (
         settings.send_telegram
         and settings.telegram_token
@@ -122,9 +140,23 @@ def main():
         return
 
     sent_keys = load_sent_keys()
+
+    selected_doubles = choose_doubles(opportunities, sent_keys)
+
+    if selected_doubles:
+        print(f"\nDuplas aprovadas para avaliação: {len(selected_doubles)}")
+
+        for number, (first, second, combined_odds) in enumerate(
+            selected_doubles, start=1
+        ):
+            print(format_double(first, second, combined_odds, number))
+    else:
+        print("Nenhuma dupla nova atende aos critérios nesta consulta.")
+
     messages = []
     new_keys = set()
 
+    # Mantém o envio das cotações individuais ainda não enviadas.
     new_items = [
         item for item in opportunities
         if item.alert_key() not in sent_keys
@@ -139,13 +171,14 @@ def main():
         )
         new_keys.update(item.alert_key() for item in new_items)
 
-    if selected_double:
-        first, second, combined_odds = selected_double
-        key = double_key(first, second)
-
-        if key not in sent_keys:
-            messages.append(format_double(first, second, combined_odds))
-            new_keys.add(key)
+    # Adiciona até duas duplas novas na mesma mensagem.
+    for number, (first, second, combined_odds) in enumerate(
+        selected_doubles, start=1
+    ):
+        messages.append(
+            format_double(first, second, combined_odds, number)
+        )
+        new_keys.add(double_key(first, second))
 
     if not messages:
         print("Nenhum alerta novo para enviar.")
