@@ -1,5 +1,5 @@
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from core.analyzer import analyze_candidate
@@ -17,7 +17,6 @@ WIN_MARKET_NAMES = {
 
 HOME_LABELS = {"home", "1"}
 AWAY_LABELS = {"away", "2"}
-DRAW_LABELS = {"draw", "x"}
 
 
 def _market_is_match_winner(name: str) -> bool:
@@ -33,12 +32,30 @@ def _selection_for_team(value: str, home: str, away: str):
     if label in AWAY_LABELS or label == away.strip().lower():
         return away
 
-    # Empate nunca será selecionado.
     return None
 
 
+def _parse_kickoff(value):
+    """Converte o horário da API para datetime com fuso."""
+    if not value:
+        return None
+
+    try:
+        parsed = datetime.fromisoformat(
+            str(value).replace("Z", "+00:00")
+        )
+
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+
+        return parsed.astimezone(timezone.utc)
+
+    except (ValueError, TypeError):
+        return None
+
+
 def _load_fixtures(client, scan_date):
-    """Busca os jogos do dia uma única vez e indexa pelo ID."""
+    """Busca os jogos e indexa pelo ID."""
     payload = client.get("fixtures", {"date": scan_date})
     fixtures = {}
 
@@ -56,8 +73,8 @@ def _load_fixtures(client, scan_date):
                 "away": away,
                 "league": (item.get("league") or {}).get("name")
                 or "Competição não informada",
-                "kickoff": fixture.get("date")
-                or "Horário não informado",
+                "kickoff": fixture.get("date"),
+                "status": (fixture.get("status") or {}).get("short"),
             }
 
     return fixtures
@@ -65,12 +82,26 @@ def _load_fixtures(client, scan_date):
 
 def _extract_candidates(payload, fixtures):
     found = {}
+    now_utc = datetime.now(timezone.utc)
 
     for item in payload.get("response", []) or []:
         fixture_id = (item.get("fixture") or {}).get("id")
         match = fixtures.get(fixture_id)
 
         if not match:
+            continue
+
+        # Somente partidas ainda não iniciadas.
+        if match["status"] != "NS":
+            continue
+
+        kickoff = _parse_kickoff(match["kickoff"])
+
+        if kickoff is None:
+            continue
+
+        # Descarta partidas que já começaram ou terminaram.
+        if kickoff <= now_utc:
             continue
 
         home = match["home"]
@@ -113,6 +144,7 @@ def _extract_candidates(payload, fixtures):
                                 "Mercado Match Winner (1X2) identificado.",
                                 f"Odd dentro da faixa configurada: {odd:.2f}.",
                                 "Cotação disponível na casa informada.",
+                                "Partida futura e ainda não iniciada.",
                             ],
                             "source": "API-Football",
                             "fixture_id": fixture_id,
@@ -125,6 +157,7 @@ def _extract_candidates(payload, fixtures):
 
     for raw in found.values():
         candidate = analyze_candidate(raw)
+
         if candidate:
             candidates.append(candidate)
 
@@ -157,7 +190,6 @@ def run_scan():
 
         print(f"Consultando partidas e odds para {scan_date}...")
 
-        # Uma consulta de calendário por dia, não uma por partida.
         fixtures = _load_fixtures(client, scan_date)
         total_requests += 1
 
@@ -177,13 +209,12 @@ def run_scan():
             print(
                 f"  Página {page}/{min(page_total, settings.max_odds_pages)}: "
                 f"{len(odds_games)} partidas com odds; "
-                f"{len(page_candidates)} candidatos."
+                f"{len(page_candidates)} candidatos futuros."
             )
 
             if page >= page_total or page >= settings.max_odds_pages:
                 break
 
-    # Remove duplicatas, mantendo a melhor cotação.
     unique = {}
 
     for item in results:
@@ -193,6 +224,7 @@ def run_scan():
             unique[key] = item
 
     print(f"Consultas de dados realizadas: {total_requests}.")
+    print(f"Partidas futuras aprovadas: {len(unique)}.")
 
     return sorted(
         unique.values(),
