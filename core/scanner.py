@@ -173,10 +173,12 @@ def _extract_candidates(payload, fixtures):
     return candidates
 
 
-def _load_team_statistics(client, candidates, fixtures, max_teams=6):
-    """Busca estatísticas recentes com cache e limite de consultas."""
 
-    team_requests = {}
+def _load_team_statistics(client, candidates, fixtures, max_teams=6):
+    """Busca estatísticas recentes com limite e controle de falhas."""
+
+    selected_teams = set()
+    selected_fixtures = {}
 
     for candidate in candidates:
         match = fixtures.get(candidate.fixture_id)
@@ -184,27 +186,31 @@ def _load_team_statistics(client, candidates, fixtures, max_teams=6):
         if not match:
             continue
 
-        season = match.get("season")
-
         try:
-            season = int(season)
+            season = int(match.get("season"))
             home_id = int(match.get("home_id"))
             away_id = int(match.get("away_id"))
         except (TypeError, ValueError):
             continue
 
-        team_requests.setdefault(
+        pair = {
             (home_id, season),
-            None,
-        )
-        team_requests.setdefault(
             (away_id, season),
-            None,
+        }
+
+        new_teams = pair - selected_teams
+
+        if len(selected_teams) + len(new_teams) > max_teams:
+            continue
+
+        selected_teams.update(pair)
+        selected_fixtures[candidate.fixture_id] = (
+            home_id,
+            away_id,
+            season,
         )
 
     team_cache = {}
-
-    selected_teams = list(team_requests.keys())[:max_teams]
 
     print(
         f"Consultando histórico de até "
@@ -212,46 +218,40 @@ def _load_team_statistics(client, candidates, fixtures, max_teams=6):
     )
 
     for team_id, season in selected_teams:
-        payload = client.get_last_fixtures(
-            team_id=team_id,
-            season=season,
-            last=5,
-        )
+        try:
+            payload = client.get_last_fixtures(
+                team_id=team_id,
+                season=season,
+                last=5,
+            )
 
-        games = payload.get("response") or []
+            games = payload.get("response") or []
 
-        team_cache[(team_id, season)] = summarize_team_form(
-            games,
-            team_id,
-        )
+            team_cache[(team_id, season)] = summarize_team_form(
+                games,
+                team_id,
+            )
+
+        except Exception as error:
+            print(
+                f"Falha ao consultar equipe {team_id}: {error}"
+            )
+            break
 
     statistics = {}
 
-    for candidate in candidates:
-        match = fixtures.get(candidate.fixture_id)
-
-        if not match:
-            continue
-
-        try:
-            season = int(match["season"])
-            home_id = int(match["home_id"])
-            away_id = int(match["away_id"])
-        except (KeyError, TypeError, ValueError):
-            continue
-
-        statistics[candidate.fixture_id] = {
+    for fixture_id, (home_id, away_id, season) in selected_fixtures.items():
+        statistics[fixture_id] = {
             "home": team_cache.get((home_id, season)),
             "away": team_cache.get((away_id, season)),
         }
 
     print(
-        f"Equipes consultadas: {len(selected_teams)}; "
-        f"consultas estatísticas realizadas: {len(selected_teams)}."
+        f"Equipes consultadas com sucesso: {len(team_cache)}."
     )
 
     return statistics
-    
+
        
 def run_scan():
     if settings.demo_mode:
