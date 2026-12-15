@@ -54,8 +54,9 @@ def _parse_kickoff(value):
         return None
 
 
+
 def _load_fixtures(client, scan_date):
-    """Busca os jogos e indexa pelo ID."""
+    """Busca os jogos e indexa pelo ID, incluindo IDs das equipes e temporada."""
     payload = client.get("fixtures", {"date": scan_date})
     fixtures = {}
 
@@ -63,21 +64,29 @@ def _load_fixtures(client, scan_date):
         fixture = item.get("fixture") or {}
         fixture_id = fixture.get("id")
         teams = item.get("teams") or {}
+        league = item.get("league") or {}
 
-        home = (teams.get("home") or {}).get("name")
-        away = (teams.get("away") or {}).get("name")
+        home_data = teams.get("home") or {}
+        away_data = teams.get("away") or {}
+
+        home = home_data.get("name")
+        away = away_data.get("name")
 
         if fixture_id and home and away:
             fixtures[fixture_id] = {
                 "home": home,
                 "away": away,
-                "league": (item.get("league") or {}).get("name")
-                or "Competição não informada",
+                "home_id": home_data.get("id"),
+                "away_id": away_data.get("id"),
+                "league": league.get("name") or "Competição não informada",
+                "league_id": league.get("id"),
+                "season": league.get("season"),
                 "kickoff": fixture.get("date"),
                 "status": (fixture.get("status") or {}).get("short"),
             }
 
     return fixtures
+
 
 
 def _extract_candidates(payload, fixtures):
