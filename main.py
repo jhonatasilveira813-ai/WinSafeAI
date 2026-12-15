@@ -110,7 +110,7 @@ def main():
     print(" WINSAFE AI | Vitória simples + Duplas")
     print("=" * 56)
     print(f"Odds individuais: {settings.min_odds:.2f} a {settings.max_odds:.2f}")
-    print(f"Odd da dupla: {MIN_DOUBLE_ODDS:.2f} a {MAX_DOUBLE_ODDS:.2f}")
+    print(f"Odd mínima da dupla: {MIN_DOUBLE_ODDS:.2f} (sem limite máximo)")
     print(f"Máximo de duplas por varredura: {MAX_DOUBLES_PER_SCAN}")
     print(f"Modo: {'DEMONSTRAÇÃO' if settings.demo_mode else 'API-Football REAL'}")
 
