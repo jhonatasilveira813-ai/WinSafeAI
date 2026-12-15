@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 from core.analyzer import analyze_candidate
 from core.api_football import APIFootballClient
 from core.config import settings
-
+from core.statistics import summarize_team_form
 
 WIN_MARKET_NAMES = {
     "match winner",
