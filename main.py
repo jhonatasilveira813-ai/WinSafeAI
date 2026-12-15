@@ -43,7 +43,7 @@ def choose_doubles(opportunities, sent_keys=None):
 
         combined_odds = first.odds * second.odds
 
-        if MIN_DOUBLE_ODDS <= combined_odds <= MAX_DOUBLE_ODDS:
+       if combined_odds >= MIN_DOUBLE_ODDS:
             key = double_key(first, second)
 
             if key in sent_keys:
