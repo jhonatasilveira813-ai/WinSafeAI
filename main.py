@@ -28,6 +28,7 @@ def save_sent_keys(keys):
     )
 
 
+
 def choose_doubles(opportunities, sent_keys=None):
     if sent_keys is None:
         sent_keys = set()
@@ -43,7 +44,7 @@ def choose_doubles(opportunities, sent_keys=None):
 
         combined_odds = first.odds * second.odds
 
-       if combined_odds >= MIN_DOUBLE_ODDS:
+        if combined_odds >= MIN_DOUBLE_ODDS:
             key = double_key(first, second)
 
             if key in sent_keys:
@@ -56,7 +57,6 @@ def choose_doubles(opportunities, sent_keys=None):
                 (score, distance, first, second, combined_odds)
             )
 
-    # Prioriza pontuação e proximidade da odd ideal de 1.85.
     valid_doubles.sort(key=lambda item: (-item[0], item[1]))
 
     selected = []
@@ -66,7 +66,6 @@ def choose_doubles(opportunities, sent_keys=None):
         if len(selected) >= MAX_DOUBLES_PER_SCAN:
             break
 
-        # Não reutiliza jogos em outras duplas da mesma varredura.
         if first.fixture_id in used_fixtures:
             continue
 
