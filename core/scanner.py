@@ -7,6 +7,7 @@ from core.api_football import APIFootballClient
 from core.config import settings
 from core.statistics import summarize_team_form
 
+
 WIN_MARKET_NAMES = {
     "match winner",
     "1x2",
@@ -54,9 +55,8 @@ def _parse_kickoff(value):
         return None
 
 
-
 def _load_fixtures(client, scan_date):
-    """Busca os jogos e indexa pelo ID, incluindo IDs das equipes e temporada."""
+    """Busca os jogos e indexa pelo ID."""
     payload = client.get("fixtures", {"date": scan_date})
     fixtures = {}
 
@@ -78,7 +78,8 @@ def _load_fixtures(client, scan_date):
                 "away": away,
                 "home_id": home_data.get("id"),
                 "away_id": away_data.get("id"),
-                "league": league.get("name") or "Competição não informada",
+                "league": league.get("name")
+                or "Competição não informada",
                 "league_id": league.get("id"),
                 "season": league.get("season"),
                 "kickoff": fixture.get("date"),
@@ -86,7 +87,6 @@ def _load_fixtures(client, scan_date):
             }
 
     return fixtures
-
 
 
 def _extract_candidates(payload, fixtures):
@@ -106,18 +106,16 @@ def _extract_candidates(payload, fixtures):
 
         kickoff = _parse_kickoff(match["kickoff"])
 
-        if kickoff is None:
-            continue
-
-        # Descarta partidas que já começaram ou terminaram.
-        if kickoff <= now_utc:
+        if kickoff is None or kickoff <= now_utc:
             continue
 
         home = match["home"]
         away = match["away"]
 
         for bookmaker in item.get("bookmakers", []) or []:
-            bookmaker_name = bookmaker.get("name") or "Casa não informada"
+            bookmaker_name = (
+                bookmaker.get("name") or "Casa não informada"
+            )
 
             for bet in bookmaker.get("bets", []) or []:
                 if not _market_is_match_winner(bet.get("name", "")):
@@ -125,7 +123,9 @@ def _extract_candidates(payload, fixtures):
 
                 for value in bet.get("values", []) or []:
                     selection = _selection_for_team(
-                        value.get("value", ""), home, away
+                        value.get("value", ""),
+                        home,
+                        away,
                     )
 
                     if selection is None:
@@ -168,13 +168,20 @@ def _extract_candidates(payload, fixtures):
         candidate = analyze_candidate(raw)
 
         if candidate:
+            # Mantém somente os critérios originais.
+            # As estatísticas serão acrescentadas depois.
+            candidate.reasons = list(raw["reasons"])
             candidates.append(candidate)
 
     return candidates
 
 
-
-def _load_team_statistics(client, candidates, fixtures, max_teams=6):
+def _load_team_statistics(
+    client,
+    candidates,
+    fixtures,
+    max_teams=6,
+):
     """Busca estatísticas recentes com limite e controle de falhas."""
 
     selected_teams = set()
@@ -204,6 +211,7 @@ def _load_team_statistics(client, candidates, fixtures, max_teams=6):
             continue
 
         selected_teams.update(pair)
+
         selected_fixtures[candidate.fixture_id] = (
             home_id,
             away_id,
@@ -211,6 +219,7 @@ def _load_team_statistics(client, candidates, fixtures, max_teams=6):
         )
 
     team_cache = {}
+    stats_requests = 0
 
     print(
         f"Consultando histórico de até "
@@ -219,6 +228,9 @@ def _load_team_statistics(client, candidates, fixtures, max_teams=6):
 
     for team_id, season in selected_teams:
         try:
+            # Conta a tentativa antes da chamada.
+            stats_requests += 1
+
             payload = client.get_last_fixtures(
                 team_id=team_id,
                 season=season,
@@ -250,15 +262,25 @@ def _load_team_statistics(client, candidates, fixtures, max_teams=6):
         f"Equipes consultadas com sucesso: {len(team_cache)}."
     )
 
-    return statistics
+    print(
+        f"Tentativas de consultas estatísticas: {stats_requests}."
+    )
 
-       
+    return statistics, stats_requests
+
+
 def run_scan():
     if settings.demo_mode:
-        print("Modo demonstração ativado; scanner real não será consultado.")
+        print(
+            "Modo demonstração ativado; "
+            "scanner real não será consultado."
+        )
         return []
 
     client = APIFootballClient()
+
+    # A consulta de status também entra na contagem.
+    total_requests = 1
 
     status = client.check_connection()
     account = (status.get("response") or {}).get("requests", {})
@@ -270,33 +292,51 @@ def run_scan():
             f"limite diário: {account.get('limit_day', '?')}."
         )
 
-    today = datetime.now(ZoneInfo(settings.timezone)).date()
+    today = datetime.now(
+        ZoneInfo(settings.timezone)
+    ).date()
+
     results = []
-    total_requests = 0
+    all_fixtures = {}
 
     for offset in range(settings.scan_days_ahead + 1):
-        scan_date = (today + timedelta(days=offset)).isoformat()
+        scan_date = (
+            today + timedelta(days=offset)
+        ).isoformat()
 
-        print(f"Consultando partidas e odds para {scan_date}...")
+        print(
+            f"Consultando partidas e odds para {scan_date}..."
+        )
 
         fixtures = _load_fixtures(client, scan_date)
+        all_fixtures.update(fixtures)
         total_requests += 1
 
-        print(f"  Partidas identificadas: {len(fixtures)}.")
+        print(
+            f"  Partidas identificadas: {len(fixtures)}."
+        )
 
         for page in range(1, settings.max_odds_pages + 1):
-            payload = client.get_prematch_odds(scan_date, page)
+            payload = client.get_prematch_odds(
+                scan_date,
+                page,
+            )
             total_requests += 1
 
             odds_games = payload.get("response") or []
-            page_candidates = _extract_candidates(payload, fixtures)
+            page_candidates = _extract_candidates(
+                payload,
+                fixtures,
+            )
+
             results.extend(page_candidates)
 
             paging = payload.get("paging") or {}
             page_total = int(paging.get("total") or 1)
 
             print(
-                f"  Página {page}/{min(page_total, settings.max_odds_pages)}: "
+                f"  Página {page}/"
+                f"{min(page_total, settings.max_odds_pages)}: "
                 f"{len(odds_games)} partidas com odds; "
                 f"{len(page_candidates)} candidatos futuros."
             )
@@ -304,6 +344,47 @@ def run_scan():
             if page >= page_total or page >= settings.max_odds_pages:
                 break
 
+    # Busca estatísticas depois de reunir os candidatos.
+    statistics, stats_requests = _load_team_statistics(
+        client,
+        results,
+        all_fixtures,
+        max_teams=6,
+    )
+
+    total_requests += stats_requests
+
+    # Acrescenta os dados estatísticos aos candidatos.
+    for candidate in results:
+        candidate_stats = statistics.get(
+            candidate.fixture_id,
+            {},
+        )
+
+        raw_statistics = {
+            "home": candidate_stats.get("home"),
+            "away": candidate_stats.get("away"),
+        }
+
+        updated = analyze_candidate({
+            "odds": candidate.odds,
+            "home": candidate.home,
+            "away": candidate.away,
+            "selection": candidate.selection,
+            "score": candidate.score,
+            "reasons": candidate.reasons,
+            "source": candidate.source,
+            "fixture_id": candidate.fixture_id,
+            "league": candidate.league,
+            "kickoff": candidate.kickoff,
+            "bookmaker": candidate.bookmaker,
+            "statistics": raw_statistics,
+        })
+
+        if updated:
+            candidate.reasons = updated.reasons
+
+    # Remove candidatos duplicados.
     unique = {}
 
     for item in results:
@@ -312,8 +393,13 @@ def run_scan():
         if key not in unique or item.odds > unique[key].odds:
             unique[key] = item
 
-    print(f"Consultas de dados realizadas: {total_requests}.")
-    print(f"Partidas futuras aprovadas: {len(unique)}.")
+    print(
+        f"Consultas de dados realizadas: {total_requests}."
+    )
+
+    print(
+        f"Partidas futuras aprovadas: {len(unique)}."
+    )
 
     return sorted(
         unique.values(),
