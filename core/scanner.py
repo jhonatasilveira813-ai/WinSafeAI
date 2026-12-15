@@ -173,6 +173,86 @@ def _extract_candidates(payload, fixtures):
     return candidates
 
 
+def _load_team_statistics(client, candidates, fixtures, max_teams=6):
+    """Busca estatísticas recentes com cache e limite de consultas."""
+
+    team_requests = {}
+
+    for candidate in candidates:
+        match = fixtures.get(candidate.fixture_id)
+
+        if not match:
+            continue
+
+        season = match.get("season")
+
+        try:
+            season = int(season)
+            home_id = int(match.get("home_id"))
+            away_id = int(match.get("away_id"))
+        except (TypeError, ValueError):
+            continue
+
+        team_requests.setdefault(
+            (home_id, season),
+            None,
+        )
+        team_requests.setdefault(
+            (away_id, season),
+            None,
+        )
+
+    team_cache = {}
+
+    selected_teams = list(team_requests.keys())[:max_teams]
+
+    print(
+        f"Consultando histórico de até "
+        f"{len(selected_teams)} equipes..."
+    )
+
+    for team_id, season in selected_teams:
+        payload = client.get_last_fixtures(
+            team_id=team_id,
+            season=season,
+            last=5,
+        )
+
+        games = payload.get("response") or []
+
+        team_cache[(team_id, season)] = summarize_team_form(
+            games,
+            team_id,
+        )
+
+    statistics = {}
+
+    for candidate in candidates:
+        match = fixtures.get(candidate.fixture_id)
+
+        if not match:
+            continue
+
+        try:
+            season = int(match["season"])
+            home_id = int(match["home_id"])
+            away_id = int(match["away_id"])
+        except (KeyError, TypeError, ValueError):
+            continue
+
+        statistics[candidate.fixture_id] = {
+            "home": team_cache.get((home_id, season)),
+            "away": team_cache.get((away_id, season)),
+        }
+
+    print(
+        f"Equipes consultadas: {len(selected_teams)}; "
+        f"consultas estatísticas realizadas: {len(selected_teams)}."
+    )
+
+    return statistics
+    
+       
 def run_scan():
     if settings.demo_mode:
         print("Modo demonstração ativado; scanner real não será consultado.")
