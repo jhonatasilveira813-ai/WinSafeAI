@@ -10,7 +10,6 @@ from core.telegram_bot import send_message
 SENT_FILE = Path(__file__).resolve().parent / "data" / "sent_alerts.json"
 
 MIN_DOUBLE_ODDS = 1.70
-MAX_DOUBLE_ODDS = 2.00
 MAX_DOUBLES_PER_SCAN = 2
 
 
