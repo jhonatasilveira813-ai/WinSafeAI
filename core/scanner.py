@@ -1,233 +1,336 @@
-
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
+from difflib import SequenceMatcher
+import time
 
-from core.analyzer import analyze_candidate
-from core.api_football import APIFootballClient
 from core.config import settings
+from core.analyzer import analyze_candidate
+from core.pitchapi import (
+    PitchAPI, parse_time, norm_name,
+    validate_history, build_standings
+)
+from core.therundown import TheRundown, event_selections
 
 
-WIN_MARKET_NAMES = {
-    "match winner",
-    "1x2",
-    "full time result",
-    "fulltime result",
-    "regular time result",
-}
-
-HOME_LABELS = {"home", "1"}
-AWAY_LABELS = {"away", "2"}
+def _similar(a, b):
+    a, b = norm_name(a), norm_name(b)
+    if not a or not b:
+        return 0
+    if a == b or a in b or b in a:
+        return 1.0
+    return SequenceMatcher(None, a, b).ratio()
 
 
-def _market_is_match_winner(name: str) -> bool:
-    return " ".join(str(name).lower().split()) in WIN_MARKET_NAMES
+def _match_pitch(event, fixtures):
+    teams = event.get("teams") or []
+    rh = next((t for t in teams if t.get("is_home")), None)
+    ra = next((t for t in teams if t.get("is_away")), None)
+
+    if not rh or not ra:
+        return None
+
+    rtime = parse_time(event.get("event_date"))
+    if not rtime:
+        return None
+
+    matches = []
+
+    for fixture in fixtures:
+        ph = (fixture.get("home_team") or {}).get("name")
+        pa = (fixture.get("away_team") or {}).get("name")
+        ptime = parse_time(fixture.get("time_utc"))
+
+        if not ph or not pa or not ptime:
+            continue
+
+        if abs((ptime - rtime).total_seconds()) > 600:
+            continue
+
+        score = (
+            _similar(rh.get("name"), ph)
+            + _similar(ra.get("name"), pa)
+        ) / 2
+
+        if score >= 0.88:
+            matches.append((score, fixture))
+
+    matches.sort(key=lambda item: item[0], reverse=True)
+
+    if not matches:
+        return None
+
+    # Se duas partidas forem igualmente plaus?veis, n?o arrisca associar
+    # uma cota??o ao jogo errado.
+    if len(matches) > 1 and matches[0][0] - matches[1][0] < 0.03:
+        return None
+
+    return matches[0][1]
 
 
-def _selection_for_team(value: str, home: str, away: str):
-    label = " ".join(str(value).strip().lower().split())
-
-    if label in HOME_LABELS or label == home.strip().lower():
-        return home
-
-    if label in AWAY_LABELS or label == away.strip().lower():
-        return away
-
+def _find_table_team(table, name):
+    target = norm_name(name)
+    for team in table.values():
+        if norm_name(team.get("name", "")) == target:
+            return team
     return None
 
 
-def _parse_kickoff(value):
-    """Converte o horário da API para datetime com fuso."""
-    if not value:
-        return None
+def _valid_table(table, home, away):
+    if not table or len(table) < 8:
+        return False
 
-    try:
-        parsed = datetime.fromisoformat(
-            str(value).replace("Z", "+00:00")
-        )
+    rows = list(table.values())
+    played = [row.get("played", 0) for row in rows]
 
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
+    if not played or min(played) < 5:
+        return False
 
-        return parsed.astimezone(timezone.utc)
+    # Uma diferen?a grande de partidas disputadas sugere tabela incompleta.
+    if max(played) - min(played) > 2:
+        return False
 
-    except (ValueError, TypeError):
-        return None
-
-
-def _load_fixtures(client, scan_date):
-    """Busca os jogos e indexa pelo ID."""
-    payload = client.get("fixtures", {"date": scan_date})
-    fixtures = {}
-
-    for item in payload.get("response", []) or []:
-        fixture = item.get("fixture") or {}
-        fixture_id = fixture.get("id")
-        teams = item.get("teams") or {}
-
-        home = (teams.get("home") or {}).get("name")
-        away = (teams.get("away") or {}).get("name")
-
-        if fixture_id and home and away:
-            fixtures[fixture_id] = {
-                "home": home,
-                "away": away,
-                "league": (item.get("league") or {}).get("name")
-                or "Competição não informada",
-                "kickoff": fixture.get("date"),
-                "status": (fixture.get("status") or {}).get("short"),
-            }
-
-    return fixtures
+    return (
+        _find_table_team(table, home) is not None
+        and _find_table_team(table, away) is not None
+    )
 
 
-def _extract_candidates(payload, fixtures):
-    found = {}
-    now_utc = datetime.now(timezone.utc)
+def _fmt_overall(name, stats):
+    item = stats["overall"]
+    return (
+        f"{name}: {item['played']} jogos recentes, "
+        f"{item['wins']}V/{item['draws']}E/{item['losses']}D; "
+        f"{item['gf']} gols marcados e {item['ga']} sofridos."
+    )
 
-    for item in payload.get("response", []) or []:
-        fixture_id = (item.get("fixture") or {}).get("id")
-        match = fixtures.get(fixture_id)
 
-        if not match:
-            continue
+def _fmt_venue(name, venue, stats):
+    played = stats["played"]
+    wins = stats["wins"]
+    rate = wins / played * 100 if played else 0
+    label = "em casa" if venue == "home" else "fora de casa"
 
-        # Somente partidas ainda não iniciadas.
-        if match["status"] != "NS":
-            continue
-
-        kickoff = _parse_kickoff(match["kickoff"])
-
-        if kickoff is None:
-            continue
-
-        # Descarta partidas que já começaram ou terminaram.
-        if kickoff <= now_utc:
-            continue
-
-        home = match["home"]
-        away = match["away"]
-
-        for bookmaker in item.get("bookmakers", []) or []:
-            bookmaker_name = bookmaker.get("name") or "Casa não informada"
-
-            for bet in bookmaker.get("bets", []) or []:
-                if not _market_is_match_winner(bet.get("name", "")):
-                    continue
-
-                for value in bet.get("values", []) or []:
-                    selection = _selection_for_team(
-                        value.get("value", ""), home, away
-                    )
-
-                    if selection is None:
-                        continue
-
-                    try:
-                        odd = float(value.get("odd"))
-                    except (TypeError, ValueError):
-                        continue
-
-                    if not settings.min_odds <= odd <= settings.max_odds:
-                        continue
-
-                    key = (fixture_id, selection)
-                    current = found.get(key)
-
-                    if current is None or odd > current["odds"]:
-                        found[key] = {
-                            "home": home,
-                            "away": away,
-                            "selection": selection,
-                            "odds": odd,
-                            "score": None,
-                            "reasons": [
-                                "Mercado Match Winner (1X2) identificado.",
-                                f"Odd dentro da faixa configurada: {odd:.2f}.",
-                                "Cotação disponível na casa informada.",
-                                "Partida futura e ainda não iniciada.",
-                            ],
-                            "source": "API-Football",
-                            "fixture_id": fixture_id,
-                            "league": match["league"],
-                            "kickoff": match["kickoff"],
-                            "bookmaker": bookmaker_name,
-                        }
-
-    candidates = []
-
-    for raw in found.values():
-        candidate = analyze_candidate(raw)
-
-        if candidate:
-            candidates.append(candidate)
-
-    return candidates
+    return (
+        f"{name} {label}: {played} jogos, {wins} vit?rias "
+        f"({rate:.1f}% de aproveitamento em vit?rias)."
+    )
 
 
 def run_scan():
-    if settings.demo_mode:
-        print("Modo demonstração ativado; scanner real não será consultado.")
-        return []
+    pitch = PitchAPI()
+    rundown = TheRundown()
 
-    client = APIFootballClient()
+    today = datetime.now(
+        ZoneInfo(settings.timezone)
+    ).date()
 
-    status = client.check_connection()
-    account = (status.get("response") or {}).get("requests", {})
+    dates = [
+        (today + timedelta(days=i)).isoformat()
+        for i in range(settings.scan_days_ahead + 1)
+    ]
 
-    if account:
-        print(
-            f"API conectada. Consumo informado: "
-            f"{account.get('current', '?')}; "
-            f"limite diário: {account.get('limit_day', '?')}."
-        )
+    sports = rundown.soccer_sports()
+    print(f"Competi??es de futebol catalogadas: {len(sports)}")
 
-    today = datetime.now(ZoneInfo(settings.timezone)).date()
-    results = []
-    total_requests = 0
+    candidates = []
+    history_cache = {}
+    seen = set()
 
-    for offset in range(settings.scan_days_ahead + 1):
-        scan_date = (today + timedelta(days=offset)).isoformat()
+    rejected = {
+        "historico": 0,
+        "classificacao": 0,
+        "temporada": 0,
+        "vantagem_pontos": 0,
+        "desempenho": 0,
+        "mapeamento": 0,
+    }
 
-        print(f"Consultando partidas e odds para {scan_date}...")
+    for date in dates:
+        fixtures = pitch.fixtures(date)
+        print(f"{date}: {len(fixtures)} jogos no PitchAPI.")
 
-        fixtures = _load_fixtures(client, scan_date)
-        total_requests += 1
+        for sport in sports:
+            events = rundown.events(sport["sport_id"], date)
 
-        print(f"  Partidas identificadas: {len(fixtures)}.")
+            for event in events:
+                selections = event_selections(event)
+                if not selections:
+                    continue
 
-        for page in range(1, settings.max_odds_pages + 1):
-            payload = client.get_prematch_odds(scan_date, page)
-            total_requests += 1
+                fixture = _match_pitch(event, fixtures)
+                if not fixture:
+                    rejected["mapeamento"] += 1
+                    continue
 
-            odds_games = payload.get("response") or []
-            page_candidates = _extract_candidates(payload, fixtures)
-            results.extend(page_candidates)
+                league_id = (fixture.get("league") or {}).get("id")
+                if not league_id:
+                    rejected["temporada"] += 1
+                    continue
 
-            paging = payload.get("paging") or {}
-            page_total = int(paging.get("total") or 1)
+                if league_id not in history_cache:
+                    history_cache[league_id] = pitch.league_history_data(league_id)
 
-            print(
-                f"  Página {page}/{min(page_total, settings.max_odds_pages)}: "
-                f"{len(odds_games)} partidas com odds; "
-                f"{len(page_candidates)} candidatos futuros."
-            )
+                league_meta, history = history_cache[league_id]
 
-            if page >= page_total or page >= settings.max_odds_pages:
-                break
+                # Sem identifica??o da temporada, n?o usa hist?rico
+                # que possa misturar ?pocas diferentes.
+                season = (
+                    league_meta.get("season")
+                    if isinstance(league_meta, dict) else None
+                )
+                if season in (None, ""):
+                    rejected["temporada"] += 1
+                    continue
 
-    unique = {}
+                if not history:
+                    rejected["historico"] += 1
+                    continue
 
-    for item in results:
-        key = (item.fixture_id, item.selection)
+                kickoff = parse_time(event.get("event_date"))
+                if not kickoff or kickoff <= datetime.now(timezone.utc):
+                    continue
 
-        if key not in unique or item.odds > unique[key].odds:
-            unique[key] = item
+                home = (fixture.get("home_team") or {}).get("name")
+                away = (fixture.get("away_team") or {}).get("name")
 
-    print(f"Consultas de dados realizadas: {total_requests}.")
-    print(f"Partidas futuras aprovadas: {len(unique)}.")
+                if not home or not away:
+                    rejected["mapeamento"] += 1
+                    continue
 
-    return sorted(
-        unique.values(),
-        key=lambda item: item.odds,
-        reverse=True,
-    )
+                home_stats = validate_history(history, home, kickoff)
+                away_stats = validate_history(history, away, kickoff)
+
+                if not home_stats or not away_stats:
+                    rejected["historico"] += 1
+                    continue
+
+                table = build_standings(history, kickoff)
+
+                if not _valid_table(table, home, away):
+                    rejected["classificacao"] += 1
+                    continue
+
+                home_row = _find_table_team(table, home)
+                away_row = _find_table_team(table, away)
+
+                if not home_row or not away_row:
+                    rejected["classificacao"] += 1
+                    continue
+
+                for quote in selections:
+                    odds = quote["odds"]
+
+                    if not settings.min_odds <= odds <= settings.max_odds:
+                        continue
+
+                    home_similarity = _similar(quote["selection"], home)
+                    away_similarity = _similar(quote["selection"], away)
+
+                    if max(home_similarity, away_similarity) < 0.88:
+                        rejected["mapeamento"] += 1
+                        continue
+
+                    if abs(home_similarity - away_similarity) < 0.05:
+                        rejected["mapeamento"] += 1
+                        continue
+
+                    selection = home if home_similarity > away_similarity else away
+
+                    key = (fixture.get("id"), selection)
+                    if key in seen:
+                        continue
+
+                    if selection == home:
+                        selected_stats = home_stats["home"]
+                        opponent_stats = away_stats["away"]
+                        selected_row = home_row
+                        opponent_row = away_row
+                        selected_venue = "home"
+                        opponent_venue = "away"
+                    else:
+                        selected_stats = away_stats["away"]
+                        opponent_stats = home_stats["home"]
+                        selected_row = away_row
+                        opponent_row = home_row
+                        selected_venue = "away"
+                        opponent_venue = "home"
+
+                    # Exige pelo menos tr?s partidas de cada equipe
+                    # na condi??o de mando relevante.
+                    if (
+                        selected_stats.get("played", 0) < 3
+                        or opponent_stats.get("played", 0) < 3
+                    ):
+                        rejected["desempenho"] += 1
+                        continue
+
+                    selected_rate = (
+                        selected_stats["wins"] / selected_stats["played"]
+                    )
+
+                    if selected_rate < 0.60:
+                        rejected["desempenho"] += 1
+                        continue
+
+                    points_difference = (
+                        selected_row["points"] - opponent_row["points"]
+                    )
+
+                    if not 3 <= points_difference <= 12:
+                        rejected["vantagem_pontos"] += 1
+                        continue
+
+                    reasons = [
+                        _fmt_overall(home, home_stats),
+                        _fmt_overall(away, away_stats),
+                        _fmt_venue(selection, selected_venue, selected_stats),
+                        _fmt_venue(
+                            away if selection == home else home,
+                            opponent_venue,
+                            opponent_stats
+                        ),
+                        (
+                            f"Classifica??o reconstru?da antes do jogo "
+                            f"(temporada {season}): {selection} "
+                            f"{selected_row['points']} pontos; advers?rio "
+                            f"{opponent_row['points']} pontos; "
+                            f"vantagem de {points_difference} pontos."
+                        ),
+                    ]
+
+                    raw = {
+                        "home": home,
+                        "away": away,
+                        "selection": selection,
+                        "odds": odds,
+                        "score": None,
+                        "reasons": reasons,
+                        "stats": {
+                            "validated": True,
+                            "screening_score": None,
+                        },
+                        "fixture_id": fixture["id"],
+                        "league": (fixture.get("league") or {}).get("name"),
+                        "kickoff": event.get("event_date"),
+                        "bookmaker": quote["bookmaker"],
+                        "odds_updated_at": quote.get("updated_at"),
+                    }
+
+                    candidate = analyze_candidate(raw)
+
+                    if candidate:
+                        candidates.append(candidate)
+                        seen.add(key)
+
+            time.sleep(1.1)
+
+    print("\nRESUMO DOS FILTROS")
+    print(f"Sele??es aprovadas: {len(candidates)}")
+    print(f"Descartadas por hist?rico: {rejected['historico']}")
+    print(f"Descartadas por classifica??o: {rejected['classificacao']}")
+    print(f"Descartadas por temporada n?o identificada: {rejected['temporada']}")
+    print(f"Descartadas por vantagem de pontos: {rejected['vantagem_pontos']}")
+    print(f"Descartadas por desempenho em casa/fora: {rejected['desempenho']}")
+    print(f"Descartadas por mapeamento amb?guo: {rejected['mapeamento']}")
+
+    return candidates

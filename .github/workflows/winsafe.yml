@@ -4,6 +4,12 @@ on:
   schedule:
     - cron: "17 * * * *"
   workflow_dispatch:
+    inputs:
+      enviar_alertas:
+        description: "Autorizar envio real ao Telegram"
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -15,7 +21,7 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
 
     steps:
       - name: Baixar projeto
@@ -31,32 +37,43 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Preparar histórico
+      - name: Preparar arquivos de controle
         run: |
           mkdir -p data
           if [ ! -f data/sent_alerts.json ]; then
             echo '[]' > data/sent_alerts.json
           fi
+          if [ ! -f data/daily_doubles.json ]; then
+            echo '{"date":"2000-01-01","double_keys":[]}' > data/daily_doubles.json
+          fi
 
-      - name: Restaurar histórico de alertas
+      - name: Restaurar histórico
         uses: actions/cache@v5
         with:
-          path: data/sent_alerts.json
-          key: winsafe-alerts-${{ github.run_id }}
+          path: |
+            data/sent_alerts.json
+            data/daily_doubles.json
+          key: winsafe-state-${{ github.run_id }}
           restore-keys: |
-            winsafe-alerts-
+            winsafe-state-
 
       - name: Executar WinSafe AI
         env:
-          API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
+          PITCHAPI_API_KEY: ${{ secrets.PITCHAPI_API_KEY }}
+          THERUNDOWN_API_KEY: ${{ secrets.THERUNDOWN_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          DEMO_MODE: "false"
           SEND_TELEGRAM: "true"
           MIN_ODDS: "1.20"
           MAX_ODDS: "1.50"
           TIMEZONE: "America/Sao_Paulo"
-          API_FOOTBALL_HOST: "v3.football.api-sports.io"
-          SCAN_DAYS_AHEAD: "0"
-          MAX_ODDS_PAGES: "2"
-        run: python main.py
+          SCAN_DAYS_AHEAD: "1"
+          MIN_HISTORY_MATCHES: "5"
+          HISTORY_WINDOW: "10"
+          REQUEST_TIMEOUT: "25"
+        run: |
+          if [[ "${{ github.event_name }}" == "schedule" || "${{ inputs.enviar_alertas }}" == "true" ]]; then
+            python main.py --send
+          else
+            python main.py
+          fi

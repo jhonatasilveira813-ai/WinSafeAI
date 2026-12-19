@@ -1,39 +1,27 @@
 from core.config import settings
 from core.models import Candidate
 
-
-def analyze_candidate(raw: dict) -> Candidate | None:
-    """Valida uma cotação 1X2 sem transformar odd em probabilidade de vitória."""
+def analyze_candidate(raw):
     try:
         odds = float(raw["odds"])
-        home = str(raw["home"]).strip()
-        away = str(raw["away"]).strip()
+        home, away = str(raw["home"]).strip(), str(raw["away"]).strip()
         selection = str(raw["selection"]).strip()
-        score_raw = raw.get("score")
-        score = int(score_raw) if score_raw is not None else None
-        reasons = list(raw.get("reasons", []))
+        reasons = list(raw["reasons"])
+        stats = raw["stats"]
     except (KeyError, TypeError, ValueError):
         return None
-
     if not settings.min_odds <= odds <= settings.max_odds:
         return None
     if not home or not away or selection not in (home, away):
         return None
-    if score is not None and not 0 <= score <= 100:
+    if not stats.get("validated") or len(reasons) < 3:
         return None
-    if len(reasons) < 2:
-        return None
-
     return Candidate(
-        home=home,
-        away=away,
-        selection=selection,
-        odds=odds,
-        score=score,
-        reasons=reasons,
-        source=str(raw.get("source", "API-Football")),
-        fixture_id=raw.get("fixture_id"),
-        league=str(raw.get("league", "Competição não informada")),
-        kickoff=str(raw.get("kickoff", "Horário não informado")),
-        bookmaker=str(raw.get("bookmaker", "Casa não informada")),
+        home=home, away=away, selection=selection, odds=odds,
+        score=stats.get("screening_score"), reasons=reasons,
+        source="TheRundown + PitchAPI", fixture_id=str(raw.get("fixture_id")),
+        league=raw.get("league", "Competição não informada"),
+        kickoff=raw.get("kickoff", "Horário não informado"),
+        bookmaker=raw.get("bookmaker", "Casa não informada"),
+        odds_updated_at=raw.get("odds_updated_at"),
     )

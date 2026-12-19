@@ -2,13 +2,21 @@ import requests
 from core.config import settings
 
 
-def send_message(message: str) -> bool:
+def send_message(message: str, enabled: bool = False) -> bool:
+    if not enabled:
+        print("Envio bloqueado: modo de simula??o.")
+        return False
+
+    if not settings.send_telegram:
+        print("Envio bloqueado: SEND_TELEGRAM est? desabilitado.")
+        return False
+
     if not settings.telegram_token or not settings.telegram_chat_id:
-        print("Telegram não configurado: token ou chat_id ausente.")
+        print("Telegram n?o configurado: token ou chat_id ausente.")
         return False
 
     url = f"https://api.telegram.org/bot{settings.telegram_token}/sendMessage"
-    # Telegram limita mensagens a 4096 caracteres; divide com margem de segurança.
+
     chunks = []
     remaining = message
     while remaining:
@@ -37,5 +45,5 @@ def send_message(message: str) -> bool:
                 return False
         return True
     except requests.RequestException as exc:
-        print(f"Falha ao enviar Telegram: {exc}")
+        print(f"Falha no envio Telegram: {exc}")
         return False
